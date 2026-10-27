@@ -16,6 +16,36 @@
       "id": "status",
       "label": "FloodLens Status",
       "help": "Check whether the FloodLens processing engine is running."
+    },
+    {
+      "id": "inspect_rasters",
+      "label": "Inspect Raster Compatibility",
+      "help": "Read-only GeoTIFF metadata and compatibility inspection for two raster paths."
+    },
+    {
+      "id": "prepare_rasters",
+      "label": "Prepare Rasters",
+      "help": "Align compatible single-band rasters to an explicit reference grid."
+    },
+    {
+      "id": "mask_rasters",
+      "label": "Mask Rasters by AOI",
+      "help": "Mask aligned rasters using a validated Polygon or MultiPolygon AOI."
+    },
+    {
+      "id": "ahp_weights",
+      "label": "Calculate AHP Weights",
+      "help": "Validate a pairwise-comparison matrix and calculate AHP weights and consistency."
+    },
+    {
+      "id": "weighted_overlay",
+      "label": "Run Weighted Overlay",
+      "help": "Standardize compatible rasters and calculate a continuous weighted susceptibility index."
+    },
+    {
+      "id": "classify_susceptibility",
+      "label": "Classify Susceptibility",
+      "help": "Classify a continuous susceptibility-index GeoTIFF and write a reproducible JSON report."
     }
   ]
 }
