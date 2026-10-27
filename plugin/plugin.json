@@ -1,0 +1,21 @@
+{
+  "id": "floodlens",
+  "name": "FloodLens",
+  "version": "0.1.0",
+  "description": "Flood susceptibility analysis and geoprocessing tools.",
+  "author": "FloodLens contributors",
+  "license": "MIT",
+  "runtime": "process",
+  "run": {
+    "windows": ["bin/floodlens_core.exe"],
+    "default": ["bin/floodlens_core"]
+  },
+  "permissions": [],
+  "commands": [
+    {
+      "id": "status",
+      "label": "FloodLens Status",
+      "help": "Check whether the FloodLens processing engine is running."
+    }
+  ]
+}
