@@ -7,7 +7,7 @@ use geotiff_writer::GeoTiffBuilder;
 use ndarray::Array2;
 use serde_json::{Value, json};
 use shapefile::Shape;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const ABSOLUTE_TOLERANCE: f64 = 1e-9;
 pub const RELATIVE_TOLERANCE: f64 = 1e-12;
@@ -83,6 +83,11 @@ pub fn prepare_rasters(params: &Value) -> Result<Value, Value> {
         }
         operations.push(operation);
     }
+    let batch_paths: Vec<(PathBuf, PathBuf)> = operations
+        .iter()
+        .map(|operation| (operation.input.clone(), operation.destination.clone()))
+        .collect();
+    validate_batch_destinations(Path::new(reference_path), &batch_paths)?;
 
     let mut results = Vec::with_capacity(operations.len());
     for operation in operations {
@@ -257,33 +262,145 @@ fn parse_preparation_operation(
     })
 }
 
-fn same_path(first: &Path, second: &Path) -> bool {
-    let normalize = |path: &Path| {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir().unwrap_or_default().join(path)
-        };
-        let normalized = if let Ok(path) = std::fs::canonicalize(&absolute) {
-            path
-        } else if let Some(file_name) = absolute.file_name() {
-            let parent = absolute.parent().unwrap_or_else(|| Path::new("."));
-            std::fs::canonicalize(parent)
-                .unwrap_or_else(|_| parent.to_path_buf())
-                .join(file_name)
-        } else {
-            absolute
-        };
-        #[cfg(windows)]
-        {
-            normalized.to_string_lossy().to_ascii_lowercase()
+#[cfg(windows)]
+fn is_verbatim_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Verbatim(_)
+                    | std::path::Prefix::VerbatimUNC(_, _)
+                    | std::path::Prefix::VerbatimDisk(_)
+                    | std::path::Prefix::DeviceNS(_)
+            )
+    )
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    // Win32 drops trailing spaces and dots from ordinary path components; a
+    // destination such as `out.tif.` is the same file as `out.tif`. Verbatim
+    // paths are exempt, so their names stay literal.
+    #[cfg(windows)]
+    let trim_trailing = !is_verbatim_path(path);
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if !normalized.has_root() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            #[cfg(windows)]
+            Component::Normal(part) if trim_trailing => {
+                let part = part.to_string_lossy();
+                let trimmed =
+                    part.trim_end_matches(|character| character == ' ' || character == '.');
+                if !trimmed.is_empty() {
+                    normalized.push(trimmed);
+                }
+            }
+            other => normalized.push(other.as_os_str()),
         }
-        #[cfg(not(windows))]
-        {
-            normalized.to_string_lossy().into_owned()
-        }
+    }
+    normalized
+}
+
+// A comparable identity for a path: absolute, lexically normalized (so `.` and
+// `..` are resolved even through directories that do not exist), then resolved
+// against the filesystem where possible so symlinks and short names compare the
+// same for files that do not exist yet. Windows paths compare case-insensitively.
+fn path_identity(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
     };
-    normalize(first) == normalize(second)
+    let lexical = lexical_normalize(&absolute);
+    let resolved = match std::fs::canonicalize(&lexical) {
+        Ok(canonical) => canonical,
+        Err(_) => match (lexical.parent(), lexical.file_name()) {
+            (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+                .map(|canonical_parent| canonical_parent.join(name))
+                .unwrap_or_else(|_| lexical.clone()),
+            _ => lexical.clone(),
+        },
+    };
+    #[cfg(windows)]
+    {
+        resolved.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved.to_string_lossy().into_owned()
+    }
+}
+
+fn same_path(first: &Path, second: &Path) -> bool {
+    path_identity(first) == path_identity(second)
+}
+
+// Validates every destination in a batch before the first write. A destination
+// must not be the reference, must not be any operation's input, must not be
+// repeated in the batch, and must not be an existing directory.
+fn validate_batch_destinations(
+    reference: &Path,
+    operations: &[(PathBuf, PathBuf)],
+) -> Result<(), Value> {
+    for (index, (_, destination)) in operations.iter().enumerate() {
+        for (other_index, (_, other_destination)) in operations.iter().enumerate().skip(index + 1) {
+            if same_path(destination, other_destination) {
+                return Err(operation_error(
+                    "duplicate_destination",
+                    format!(
+                        "Operations {} and {} write to the same destination: {}",
+                        index + 1,
+                        other_index + 1,
+                        destination.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    for (index, (_, destination)) in operations.iter().enumerate() {
+        if same_path(reference, destination) {
+            return Err(operation_error(
+                "destination_is_reference",
+                "Batch outputs must not overwrite the reference raster.",
+            ));
+        }
+        if destination.is_dir() {
+            return Err(operation_error(
+                "destination_is_directory",
+                format!(
+                    "Operation {} destination {} is an existing directory; it cannot be replaced by a raster.",
+                    index + 1,
+                    destination.display()
+                ),
+            ));
+        }
+        for (other_index, (input, _)) in operations.iter().enumerate() {
+            if same_path(destination, input) {
+                return Err(operation_error(
+                    "destination_is_batch_input",
+                    format!(
+                        "Operation {} destination {} is the input of operation {}; batch outputs are checked before any write.",
+                        index + 1,
+                        destination.display(),
+                        other_index + 1
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -705,6 +822,7 @@ pub fn mask_rasters(params: &Value) -> Result<Value, Value> {
         }
         operations.push((input_path, destination));
     }
+    validate_batch_destinations(Path::new(reference_path), &operations)?;
 
     let mut results = Vec::with_capacity(operations.len());
     for (input, destination) in operations {
