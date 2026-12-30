@@ -1,9 +1,15 @@
+//! Host-independent FloodLens command line: reads one JSON request line on standard input and
+//! writes one `{"ok": report}` or `{"error": {"code", "message"}}` line on standard output.
+//!
+//! Hosts other than RustGIS (a QGIS Processing provider, scripts) can run this program; RustGIS
+//! uses the `floodlens-rustgis` adapter, which speaks the RustGIS plugin protocol.
+
 use floodlens_core::{
     ahp_weights, classify_susceptibility, inspect_rasters, mask_rasters, prepare_rasters,
     weighted_overlay,
 };
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 
 fn main() {
     let stdin = io::stdin();
@@ -124,75 +130,11 @@ fn main() {
         return;
     }
 
-    // Ask RustGIS to display a visible status-bar notification.
-    println!(
-        "{}",
-        json!({
-            "call": {
-                "op": "host.notify",
-                "params": {
-                    "text": "FloodLens is running successfully!"
-                }
-            }
-        })
-    );
-
-    if let Err(error) = io::stdout().flush() {
-        eprintln!("Failed to flush notification request: {error}");
-        std::process::exit(1);
-    }
-
-    // RustGIS replies to the host request on stdin.
-    let host_reply = match lines.next() {
-        Some(Ok(line)) => line,
-        Some(Err(error)) => {
-            println!(
-                "{}",
-                json!({
-                    "error": format!("Failed to read host reply: {error}")
-                })
-            );
-            return;
-        }
-        None => {
-            println!(
-                "{}",
-                json!({
-                    "error": "RustGIS did not reply to the notification request."
-                })
-            );
-            return;
-        }
-    };
-
-    let reply: Value = match serde_json::from_str(&host_reply) {
-        Ok(value) => value,
-        Err(error) => {
-            println!(
-                "{}",
-                json!({
-                    "error": format!("Invalid host reply: {error}")
-                })
-            );
-            return;
-        }
-    };
-
-    if let Some(error) = reply.get("error") {
-        println!(
-            "{}",
-            json!({
-                "error": format!("RustGIS notification failed: {error}")
-            })
-        );
-        return;
-    }
-
     println!(
         "{}",
         json!({
             "ok": {
-                "message": "FloodLens is running.",
+                "message": "FloodLens core is running.",
                 "version": env!("CARGO_PKG_VERSION")
             }
         })

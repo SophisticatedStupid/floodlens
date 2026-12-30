@@ -1,0 +1,19 @@
+[package]
+name = "floodlens-rustgis"
+description = "RustGIS process-plugin adapter for floodlens_core."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "floodlens"
+path = "src/main.rs"
+
+[dependencies]
+floodlens_core = { path = "../floodlens-core" }
+serde_json = "1.0.154"

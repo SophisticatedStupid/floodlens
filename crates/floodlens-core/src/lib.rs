@@ -111,7 +111,7 @@ pub fn prepare_rasters(params: &Value) -> Result<Value, Value> {
             ));
             continue;
         }
-        if source.crs != reference.crs {
+        if !same_crs(&source, &reference) {
             results.push(failed_preparation(
                 &operation,
                 "crs_mismatch",
@@ -300,8 +300,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
             #[cfg(windows)]
             Component::Normal(part) if trim_trailing => {
                 let part = part.to_string_lossy();
-                let trimmed =
-                    part.trim_end_matches(|character| character == ' ' || character == '.');
+                let trimmed = part.trim_end_matches([' ', '.']);
                 if !trimmed.is_empty() {
                     normalized.push(trimmed);
                 }
@@ -427,6 +426,23 @@ impl PreparationDataType {
     fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::F64)
     }
+
+    /// Whether an integer type holds `value` exactly (floats hold every parsed value).
+    fn holds(self, value: f64) -> bool {
+        let (min, max) = match self {
+            Self::U8 => (0.0, f64::from(u8::MAX)),
+            Self::I8 => (f64::from(i8::MIN), f64::from(i8::MAX)),
+            Self::U16 => (0.0, f64::from(u16::MAX)),
+            Self::I16 => (f64::from(i16::MIN), f64::from(i16::MAX)),
+            Self::U32 => (0.0, f64::from(u32::MAX)),
+            Self::I32 => (f64::from(i32::MIN), f64::from(i32::MAX)),
+            // 2^64 and -2^63 are exact in f64; values past 2^53 are already rounded by parse.
+            Self::U64 => (0.0, 18_446_744_073_709_551_615.0),
+            Self::I64 => (-9_223_372_036_854_775_808.0, 9_223_372_036_854_775_807.0),
+            Self::F32 | Self::F64 => return true,
+        };
+        value.fract() == 0.0 && value >= min && value <= max
+    }
 }
 
 struct PreparationSource {
@@ -484,6 +500,21 @@ fn load_preparation_source(path: &Path) -> Result<PreparationSource, Preparation
         code: "unsupported_data_type",
         message: format!("The source data type {type_name} is not supported for preparation."),
     })?;
+    // Phase 8A F7: every raster is held whole as f64 (8 bytes a cell, several at once in an
+    // overlay), so a size past the budget is refused before it is read.
+    let cells = u64::from(file.width()) * u64::from(file.height());
+    let budget = max_cells();
+    if cells > budget {
+        return Err(PreparationError {
+            code: "raster_too_large",
+            message: format!(
+                "The raster has {cells} cells ({} x {}), more than the {budget}-cell budget (about {} MB a raster in memory). Clip it to the area of interest or coarsen it first, or raise FLOODLENS_MAX_CELLS if the machine has the memory.",
+                file.width(),
+                file.height(),
+                budget * 8 / 1_000_000
+            ),
+        });
+    }
     let values = read_values(&file, data_type).map_err(|message| PreparationError {
         code: "raster_data_unreadable",
         message,
@@ -491,7 +522,20 @@ fn load_preparation_source(path: &Path) -> Result<PreparationSource, Preparation
     let nodata_raw = file.nodata().map(str::to_owned);
     let nodata_value = nodata_raw
         .as_deref()
-        .and_then(|value| value.parse::<f64>().ok());
+        .and_then(|value| value.trim().parse::<f64>().ok());
+    // Phase 8A F6: an integer raster's NoData must be a whole number its type can hold, or
+    // no output could carry it; refuse it here rather than failing late at the write.
+    if let Some(nodata) = nodata_value
+        && !data_type.holds(nodata)
+    {
+        return Err(PreparationError {
+            code: "unsupported_nodata",
+            message: format!(
+                "The NoData value {nodata} is not representable in the raster's {} type.",
+                preparation_type_name(data_type)
+            ),
+        });
+    }
     let crs = (file.crs().crs_kind() != geotiff_reader::crs::CrsKind::Unspecified)
         .then(|| file.crs().clone());
     let transform = file.transform().copied();
@@ -512,6 +556,18 @@ fn load_preparation_source(path: &Path) -> Result<PreparationSource, Preparation
         crs,
         transform,
     })
+}
+
+/// The default largest raster, in cells, that is read into memory: 5,000 x 5,000.
+pub const DEFAULT_MAX_CELLS: u64 = 25_000_000;
+
+/// The cell budget: `FLOODLENS_MAX_CELLS` when it is a positive whole number, else the default.
+fn max_cells() -> u64 {
+    std::env::var("FLOODLENS_MAX_CELLS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_MAX_CELLS)
 }
 
 fn parse_preparation_type(name: &str) -> Option<PreparationDataType> {
@@ -585,17 +641,21 @@ fn prepare_one(
             });
             match value {
                 Some(value) => output.push(value),
-                None if source.nodata_value.is_some() => output.push(source.nodata_value.unwrap()),
-                None => {
-                    return Some(PreparationError {
-                        code: "source_coverage_missing",
-                        message: "The reference grid requests pixels outside source coverage, but the source has no numeric NoData value to preserve them safely.".into(),
-                    });
-                }
+                None => match source.nodata_value {
+                    Some(nodata) => output.push(nodata),
+                    None => {
+                        return Some(PreparationError {
+                            code: "source_coverage_missing",
+                            message: "The reference grid requests pixels outside source coverage, but the source has no numeric NoData value to preserve them safely.".into(),
+                        });
+                    }
+                },
             }
         }
     }
     if let Err(message) = write_output(source, reference, &operation.destination, &output) {
+        // A failed write leaves no partial file behind (Phase 8A F6).
+        let _ = std::fs::remove_file(&operation.destination);
         return Some(PreparationError {
             code: "output_write_failed",
             message,
@@ -624,15 +684,36 @@ fn sample_nearest(source: &PreparationSource, column: f64, row: f64) -> Option<f
 fn sample_bilinear(source: &PreparationSource, column: f64, row: f64) -> Option<f64> {
     let column = column - 0.5;
     let row = row - 0.5;
-    let column0 = column.floor() as isize;
-    let row0 = row.floor() as isize;
-    let dx = column - column0 as f64;
-    let dy = row - row0 as f64;
-    let a = sample_index(source, column0, row0)?;
-    let b = sample_index(source, column0 + 1, row0)?;
-    let c = sample_index(source, column0, row0 + 1)?;
-    let d = sample_index(source, column0 + 1, row0 + 1)?;
-    Some(a * (1.0 - dx) * (1.0 - dy) + b * dx * (1.0 - dy) + c * (1.0 - dx) * dy + d * dx * dy)
+    let (column0, dx) = stencil_axis(column);
+    let (row0, dy) = stencil_axis(row);
+    // Only neighbours with a positive weight are read (Phase 8A F1): on an identity grid the
+    // last column and row have a zero-weight neighbour past the edge, which must not turn the
+    // sample into NoData. A positive-weight neighbour that is outside or NoData still does.
+    let corners = [
+        (column0, row0, (1.0 - dx) * (1.0 - dy)),
+        (column0 + 1, row0, dx * (1.0 - dy)),
+        (column0, row0 + 1, (1.0 - dx) * dy),
+        (column0 + 1, row0 + 1, dx * dy),
+    ];
+    let mut sum = 0.0;
+    for (c, r, weight) in corners {
+        if weight > 0.0 {
+            sum += sample_index(source, c, r)? * weight;
+        }
+    }
+    Some(sum)
+}
+
+/// The stencil's first index on one axis and the fractional weight of the second, with
+/// fractions within `ABSOLUTE_TOLERANCE` of a whole pixel snapped to it, so floating-point
+/// noise in the transforms doesn't give a vanishing weight to a neighbour past the edge.
+fn stencil_axis(position: f64) -> (isize, f64) {
+    let nearest = position.round();
+    if (position - nearest).abs() <= ABSOLUTE_TOLERANCE {
+        return (nearest as isize, 0.0);
+    }
+    let first = position.floor();
+    (first as isize, position - first)
 }
 
 fn sample_index(source: &PreparationSource, column: isize, row: isize) -> Option<f64> {
@@ -657,7 +738,11 @@ fn write_output(
 ) -> Result<(), String> {
     let mut builder = GeoTiffBuilder::new(reference.width, reference.height)
         .crs(reference.file.crs().clone())
-        .transformation_matrix(reference_transform_matrix(reference.transform.unwrap()));
+        .transformation_matrix(reference_transform_matrix(
+            reference
+                .transform
+                .ok_or("The reference transform is unavailable.")?,
+        ));
     if let Some(nodata) = source.nodata_raw.as_deref() {
         builder = builder.nodata(nodata);
     }
@@ -847,7 +932,7 @@ pub fn mask_rasters(params: &Value) -> Result<Value, Value> {
             ));
             continue;
         };
-        if source_epsg != reference_epsg {
+        if source_epsg != reference_epsg || !same_crs(&source, &reference) {
             results.push(mask_failure(
                 &input,
                 &destination,
@@ -900,6 +985,7 @@ pub fn mask_rasters(params: &Value) -> Result<Value, Value> {
             continue;
         }
         if let Err(error) = write_output(&source, &reference, &destination, &values) {
+            let _ = std::fs::remove_file(&destination);
             results.push(mask_failure(
                 &input,
                 &destination,
@@ -966,6 +1052,18 @@ pub fn mask_rasters(params: &Value) -> Result<Value, Value> {
 pub fn ahp_weights(params: &Value) -> Result<Value, Value> {
     let (report, inconsistent) = calculate_ahp(params)?;
     let policy = params["consistency_policy"].as_str().unwrap_or("reject");
+    // Phase 8A F8: past n = 10 Saaty's random index is unavailable, so consistency can't be
+    // verified. Under "reject" that is refused unless explicitly acknowledged, as in overlay.
+    if report["consistency_status"] == "undefined_random_index_unavailable"
+        && policy == "reject"
+        && params["allow_undefined_consistency"] != Value::Bool(true)
+    {
+        return Err(json!({
+            "code": "undefined_consistency_ratio",
+            "message": "The consistency ratio is undefined for more than 10 criteria (no Saaty random index); set allow_undefined_consistency=true, or use consistency_policy=warn, to accept unverified weights.",
+            "ahp": report
+        }));
+    }
     if inconsistent && policy == "reject" {
         return Err(json!({
             "code": "inconsistent_matrix",
@@ -1100,7 +1198,10 @@ pub fn weighted_overlay(params: &Value) -> Result<Value, Value> {
                 ),
             ));
         }
-        if verified_epsg(&source) != verified_epsg(&reference) || !same_grid(&source, &reference) {
+        if verified_epsg(&source).is_none()
+            || !same_crs(&source, &reference)
+            || !same_grid(&source, &reference)
+        {
             return Err(operation_error(
                 "criterion_grid_incompatible",
                 format!(
@@ -1696,7 +1797,12 @@ fn write_float_output(
 ) -> Result<(), String> {
     let builder = GeoTiffBuilder::new(reference.width, reference.height)
         .crs(reference.file.crs().clone())
-        .transformation_matrix(reference.transform.unwrap().to_transformation_matrix())
+        .transformation_matrix(
+            reference
+                .transform
+                .ok_or("The reference transform is unavailable.")?
+                .to_transformation_matrix(),
+        )
         .nodata(&nodata.to_string());
     let array = Array2::from_shape_vec(
         (reference.height as usize, reference.width as usize),
@@ -1734,6 +1840,20 @@ pub fn classify_susceptibility(params: &Value) -> Result<Value, Value> {
             format!("Susceptibility input: {}", error.message),
         )
     })?;
+    // Phase 8A F2: the classified raster is written on the input's grid, so its transform and
+    // CRS must be known before any value is read; neither is invented.
+    if source.transform.is_none() {
+        return Err(operation_error(
+            "input_transform_missing",
+            "The susceptibility raster has no complete affine transform; the classified raster could not be placed.",
+        ));
+    }
+    if source.crs.is_none() {
+        return Err(operation_error(
+            "input_crs_missing",
+            "The susceptibility raster has no verified CRS; it will not be relabeled or treated as WGS84.",
+        ));
+    }
     if !matches!(
         source.data_type,
         PreparationDataType::U8
@@ -2052,7 +2172,12 @@ fn write_classified_output(
 ) -> Result<(), String> {
     let builder = GeoTiffBuilder::new(source.width, source.height)
         .crs(source.file.crs().clone())
-        .transformation_matrix(source.transform.unwrap().to_transformation_matrix())
+        .transformation_matrix(
+            source
+                .transform
+                .ok_or("The input transform is unavailable.")?
+                .to_transformation_matrix(),
+        )
         .nodata(&nodata.to_string());
     let array = Array2::from_shape_vec(
         (source.height as usize, source.width as usize),
@@ -2071,6 +2196,30 @@ fn mask_failure(input: &Path, destination: &Path, code: &str, message: &str) -> 
         "destination": destination,
         "error": { "code": code, "message": message }
     })
+}
+
+/// The one rule for "same CRS" shared by every operation (Phase 8A F4). Two CRSs with an EPSG
+/// code are the same when their model type (projected, geographic, geocentric), primary EPSG
+/// code and vertical EPSG code agree; citation text is description, not identity. A CRS
+/// without an EPSG code is compared in full. `None` means no CRS.
+pub fn crs_identity(crs: &geotiff_reader::crs::CrsInfo) -> Option<String> {
+    if crs.crs_kind() == geotiff_reader::crs::CrsKind::Unspecified {
+        return None;
+    }
+    Some(match crs.epsg() {
+        Some(epsg) => format!(
+            "model={} epsg={} vertical={:?}",
+            crs.model_type,
+            epsg,
+            crs.vertical_epsg()
+        ),
+        None => format!("{:?}", crs.crs_kind()),
+    })
+}
+
+fn same_crs(first: &PreparationSource, second: &PreparationSource) -> bool {
+    let identity = |source: &PreparationSource| source.crs.as_ref().and_then(crs_identity);
+    matches!((identity(first), identity(second)), (Some(a), Some(b)) if a == b)
 }
 
 fn verified_epsg(source: &PreparationSource) -> Option<i32> {
@@ -2128,7 +2277,7 @@ fn load_aoi(value: &Value) -> Result<AoiData, Value> {
         })?;
     let (geometries, epsg, source_report) = match format.as_str() {
         "geojson" | "json" => load_geojson_aoi(&path, value),
-        "shp" | "shapefile" => load_shapefile_aoi(&path),
+        "shp" | "shapefile" => load_shapefile_aoi(&path, value),
         "gpkg" | "geopackage" => load_geopackage_aoi(&path, value),
         _ => Err(operation_error(
             "unsupported_vector_format",
@@ -2246,15 +2395,15 @@ fn load_geojson_aoi(path: &Path, spec: &Value) -> Result<(Vec<Geometry<f64>>, i3
         .as_i64()
         .and_then(|value| i32::try_from(value).ok());
     let embedded_epsg = extract_epsg_from_json(&raw["crs"]);
-    if let (Some(explicit), Some(embedded)) = (explicit_epsg, embedded_epsg) {
-        if explicit != embedded {
-            return Err(operation_error(
-                "conflicting_crs_metadata",
-                format!(
-                    "GeoJSON request CRS EPSG:{explicit} conflicts with embedded CRS EPSG:{embedded}."
-                ),
-            ));
-        }
+    if let (Some(explicit), Some(embedded)) = (explicit_epsg, embedded_epsg)
+        && explicit != embedded
+    {
+        return Err(operation_error(
+            "conflicting_crs_metadata",
+            format!(
+                "GeoJSON request CRS EPSG:{explicit} conflicts with embedded CRS EPSG:{embedded}."
+            ),
+        ));
     }
     let epsg = explicit_epsg
         .or(embedded_epsg)
@@ -2308,7 +2457,10 @@ fn geojson_geometry(geometry: geojson::Geometry) -> Result<Geometry<f64>, Value>
     })
 }
 
-fn load_shapefile_aoi(path: &Path) -> Result<(Vec<Geometry<f64>>, i32, Value), Value> {
+fn load_shapefile_aoi(
+    path: &Path,
+    spec: &Value,
+) -> Result<(Vec<Geometry<f64>>, i32, Value), Value> {
     let shp = path.with_extension("shp");
     let shx = path.with_extension("shx");
     let dbf = path.with_extension("dbf");
@@ -2328,12 +2480,32 @@ fn load_shapefile_aoi(path: &Path) -> Result<(Vec<Geometry<f64>>, i32, Value), V
     }
     let wkt = std::fs::read_to_string(&prj)
         .map_err(|error| operation_error("crs_unreadable", error.to_string()))?;
-    let epsg = extract_epsg_from_text(&wkt).ok_or_else(|| {
-        operation_error(
-            "aoi_crs_missing_or_unidentified",
-            "The Shapefile .prj does not contain an unambiguous EPSG authority identifier.",
-        )
-    })?;
+    // Phase 8A F5: the CRS is the authority of the outermost WKT node (the projected CRS of a
+    // PROJCS / PROJCRS), not the only EPSG code in the text, which a projected CRS never has.
+    let prj_epsg = wkt_outer_epsg(&wkt);
+    let explicit_epsg = spec["crs_epsg"]
+        .as_i64()
+        .and_then(|value| i32::try_from(value).ok());
+    let (epsg, crs_source) = match (prj_epsg, explicit_epsg) {
+        (Some(prj), Some(explicit)) if prj != explicit => {
+            return Err(operation_error(
+                "conflicting_crs_metadata",
+                format!(
+                    "Request CRS EPSG:{explicit} conflicts with the Shapefile .prj CRS EPSG:{prj}."
+                ),
+            ));
+        }
+        (Some(prj), _) => (prj, ".prj"),
+        // A .prj without an authority (ESRI WKT has none) is identified only by an explicit,
+        // known request CRS; it is never guessed from the WKT names.
+        (None, Some(explicit)) => (explicit, "request crs_epsg"),
+        (None, None) => {
+            return Err(operation_error(
+                "aoi_crs_missing_or_unidentified",
+                "The Shapefile .prj has no EPSG authority for its CRS. Supply aoi.crs_epsg only when it is explicitly known.",
+            ));
+        }
+    };
     let shapes = shapefile::read_shapes(&shp)
         .map_err(|error| operation_error("malformed_shapefile", error.to_string()))?;
     let mut geometries = Vec::new();
@@ -2358,7 +2530,7 @@ fn load_shapefile_aoi(path: &Path) -> Result<(Vec<Geometry<f64>>, i32, Value), V
     Ok((
         geometries,
         epsg,
-        json!({ "format": "shapefile", "crs_source": ".prj" }),
+        json!({ "format": "shapefile", "crs_source": crs_source }),
     ))
 }
 
@@ -2452,6 +2624,53 @@ fn extract_epsg_from_json(value: &Value) -> Option<i32> {
                 .and_then(extract_epsg_from_text)
         })
     })
+}
+
+/// The EPSG code of a WKT CRS: the `AUTHORITY["EPSG", …]` (WKT1) or `ID["EPSG", …]` (WKT2)
+/// that is a direct child of the outermost node. Nested authorities (the base geographic CRS,
+/// datum, units) are skipped. Text that isn't WKT falls back to `extract_epsg_from_text`.
+fn wkt_outer_epsg(wkt: &str) -> Option<i32> {
+    let text = wkt.trim();
+    if !text.contains(['[', '(']) {
+        return extract_epsg_from_text(text);
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut in_quote = false;
+    let mut keyword_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_quote {
+            if c == b'"' {
+                in_quote = false;
+            }
+        } else if c == b'"' {
+            in_quote = true;
+        } else if c == b'[' || c == b'(' {
+            let keyword = text[keyword_start..i].trim().to_ascii_uppercase();
+            depth += 1;
+            if depth == 2 && (keyword == "AUTHORITY" || keyword == "ID") {
+                let close = text[i + 1..].find([']', ')'])? + i + 1;
+                let mut parts = text[i + 1..close]
+                    .split(',')
+                    .map(|part| part.trim().trim_matches('"').trim());
+                let authority = parts.next()?;
+                let code = parts.next()?;
+                if authority.eq_ignore_ascii_case("EPSG") {
+                    return code.parse().ok();
+                }
+            }
+            keyword_start = i + 1;
+        } else if c == b']' || c == b')' {
+            depth = depth.saturating_sub(1);
+            keyword_start = i + 1;
+        } else if c == b',' {
+            keyword_start = i + 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_epsg_from_text(text: &str) -> Option<i32> {
@@ -2570,6 +2789,7 @@ fn inspect_one(path: &Path) -> Value {
             "present": crs_present,
             "epsg": file.epsg(),
             "definition": crs_present.then(|| format!("{:?}", file.crs().crs_kind())),
+            "identity": crs_identity(file.crs()),
             "raster_type": file.crs().raster_type
         },
         "transform": transform,
@@ -2670,10 +2890,11 @@ fn compare_crs(a: &Value, b: &Value) -> Value {
     let b_present = b["crs"]["present"] == true;
     match (a_present, b_present) {
         (false, _) | (_, false) => outcome(None, "A missing CRS is unknown; WGS84 is not assumed."),
-        (true, true) if a["crs"]["definition"] == b["crs"]["definition"] => {
-            outcome(Some(true), "The parsed CRS definitions are equivalent.")
-        }
-        _ => outcome(Some(false), "The parsed CRS definitions differ."),
+        (true, true) if a["crs"]["identity"] == b["crs"]["identity"] => outcome(
+            Some(true),
+            "The CRSs are equivalent: same model type and EPSG codes (citation text is not compared).",
+        ),
+        _ => outcome(Some(false), "The CRSs differ in model type or EPSG code."),
     }
 }
 
@@ -2845,6 +3066,32 @@ fn project(polygon: &[[f64; 2]; 4], axis: [f64; 2]) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wkt_outer_epsg_takes_the_outermost_authority() {
+        let wkt1 = r#"PROJCS["WGS 84 / UTM zone 33N",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563,AUTHORITY["EPSG","7030"]],AUTHORITY["EPSG","6326"]],PRIMEM["Greenwich",0,AUTHORITY["EPSG","8901"]],UNIT["degree",0.0174532925199433,AUTHORITY["EPSG","9122"]],AUTHORITY["EPSG","4326"]],PROJECTION["Transverse_Mercator"],PARAMETER["central_meridian",15],UNIT["metre",1,AUTHORITY["EPSG","9001"]],AXIS["Easting",EAST],AUTHORITY["EPSG","32633"]]"#;
+        assert_eq!(wkt_outer_epsg(wkt1), Some(32633));
+        let wkt2 = r#"PROJCRS["WGS 84 / UTM zone 33N",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],ID["EPSG",4326]],CONVERSION["UTM zone 33N",METHOD["Transverse Mercator",ID["EPSG",9807]]],ID["EPSG",32633]]"#;
+        assert_eq!(wkt_outer_epsg(wkt2), Some(32633));
+        assert_eq!(
+            wkt_outer_epsg(r#"GEOGCS["WGS 84",AUTHORITY["EPSG","4326"]]"#),
+            Some(4326)
+        );
+        assert_eq!(wkt_outer_epsg(r#"GEOGCS["WGS 84"]"#), None);
+        assert_eq!(
+            wkt_outer_epsg(
+                r#"PROJCS["WGS_1984_UTM_Zone_33N",GEOGCS["GCS_WGS_1984",AUTHORITY["EPSG","4326"]]]"#
+            ),
+            None,
+            "a nested authority is not the projected CRS"
+        );
+        assert_eq!(
+            wkt_outer_epsg(r#"GEOGCS["a, \"b\" [c]",AUTHORITY["EPSG","4326"]]"#),
+            Some(4326),
+            "brackets in names are skipped"
+        );
+        assert_eq!(wkt_outer_epsg("EPSG:3857"), Some(3857));
+    }
+
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2858,13 +3105,13 @@ mod tests {
     fn compares_full_affine_transform_including_rotation() {
         let a = json!({
             "readable": true, "width": 2, "height": 2,
-            "crs": {"present": true, "definition": "same"},
+            "crs": {"present": true, "definition": "same", "identity": "same"},
             "transform": [0.0, 1.0, 0.1, 2.0, 0.0, -1.0],
             "footprint": [[0.0, 2.0], [2.0, 2.0], [2.2, 0.0], [0.2, 0.0]]
         });
         let b = json!({
             "readable": true, "width": 2, "height": 2,
-            "crs": {"present": true, "definition": "same"},
+            "crs": {"present": true, "definition": "same", "identity": "same"},
             "transform": [0.0, 1.0, 0.0, 2.0, 0.0, -1.0],
             "footprint": [[0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]]
         });
@@ -2877,7 +3124,7 @@ mod tests {
     #[test]
     fn missing_crs_is_unknown() {
         let a = json!({"readable":true,"crs":{"present":false}});
-        let b = json!({"readable":true,"crs":{"present":true,"definition":"x"}});
+        let b = json!({"readable":true,"crs":{"present":true,"definition":"x","identity":"x"}});
         assert_eq!(compare_crs(&a, &b)["status"], "unknown");
     }
 
@@ -2983,7 +3230,7 @@ mod tests {
 
     #[test]
     fn preparation_writes_reference_grid_without_overwriting_source() {
-        let source = write_fixture("prepare-source", 0.0, 2.0, 0.0, 2.0, Some("-9999"));
+        let source = write_fixture("prepare-source", 0.0, 2.0, 0.0, 2.0, Some("255"));
         let result = prepare_rasters(&json!({
             "reference_path": source,
             "extent_policy": "reference_grid",
@@ -3410,7 +3657,7 @@ mod tests {
 
     #[test]
     fn mask_rejects_missing_aoi_crs_and_invalid_geometry() {
-        let source = write_fixture("mask-crs-source", 0.0, 2.0, 0.0, 2.0, Some("-9999"));
+        let source = write_fixture("mask-crs-source", 0.0, 2.0, 0.0, 2.0, Some("255"));
         let aoi_path = temporary_path("mask-missing-crs");
         fs::write(
             &aoi_path,
@@ -3428,7 +3675,7 @@ mod tests {
         );
         cleanup(&[source.as_path(), aoi_path.as_path()]);
 
-        let source = write_fixture("mask-invalid-source", 0.0, 2.0, 0.0, 2.0, Some("-9999"));
+        let source = write_fixture("mask-invalid-source", 0.0, 2.0, 0.0, 2.0, Some("255"));
         let aoi_path = temporary_path("mask-invalid");
         fs::write(
             &aoi_path,

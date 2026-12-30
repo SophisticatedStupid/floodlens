@@ -1,1 +1,4 @@
 /target
+/RustGIS/
+/dist/
+/plugin/bin/

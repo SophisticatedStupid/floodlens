@@ -405,7 +405,7 @@ fn summarize(result: &Result<Value, Value>) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn finding1_bilinear_identity_grid_loses_last_row_and_column() {
+fn finding1_bilinear_identity_grid_keeps_last_row_and_column() {
     let dir = AuditDir::new("f1-identity");
     let source = dir.path.join("source.tif");
     let destination = dir.path.join("prepared.tif");
@@ -441,24 +441,14 @@ fn finding1_bilinear_identity_grid_loses_last_row_and_column() {
         println!("  {:?}", &output[row * 4..row * 4 + 4]);
     }
 
-    // Observed (defective): every pixel whose bilinear stencil needs a neighbour to
-    // the right or below the source extent becomes NoData, including exact centres.
-    assert_eq!(output[3], NODATA_F32, "last column, first row");
-    assert_eq!(output[12], NODATA_F32, "first column, last row");
-    assert_eq!(output[15], NODATA_F32, "bottom-right pixel");
-    assert_eq!(output[7], NODATA_F32, "last column, interior row");
-    // Correct expectation for an identity grid: the values are preserved.
-    assert_ne!(output[3], 4.0);
-    assert_ne!(output[12], 13.0);
-    assert_ne!(output[15], 16.0);
-    // Interior pixels are correct, so the defect is confined to the far edges.
-    assert_eq!(output[0], 1.0);
-    assert_eq!(output[5], 6.0);
-    assert_eq!(output[10], 11.0);
+    // Fixed (Phase 8C): zero-weight neighbours past the edge are not read, so an identity
+    // grid reproduces every source value.
+    let expected: Vec<f32> = (1..=16).map(|value| value as f32).collect();
+    assert_eq!(output, expected);
 }
 
 #[test]
-fn finding1_bilinear_without_source_nodata_fails_the_operation() {
+fn finding1_bilinear_without_source_nodata_succeeds_on_identity_grid() {
     let dir = AuditDir::new("f1-nonodata");
     let source = dir.path.join("source.tif");
     let destination = dir.path.join("prepared.tif");
@@ -483,16 +473,11 @@ fn finding1_bilinear_without_source_nodata_fails_the_operation() {
         }]
     }));
     println!("EVIDENCE finding1 no-nodata: {}", summarize(&result));
+    // Fixed (Phase 8C): every reference centre is covered, so no NoData is needed.
     let report = result.expect("request is accepted");
-    assert_eq!(report["status"], "partial_failure");
-    assert_eq!(
-        report["operations"][0]["error"]["code"],
-        "source_coverage_missing"
-    );
-    assert!(
-        !destination.exists(),
-        "failed preparation must not leave an output"
-    );
+    assert_eq!(report["status"], "success");
+    let expected: Vec<f32> = (1..=16).map(|value| value as f32).collect();
+    assert_eq!(band_f32(&destination), expected);
 }
 
 #[test]
@@ -523,7 +508,7 @@ fn finding1_bilinear_fractional_sampling_interior_is_correct_but_edges_are_not()
     };
     write_f32(
         &reference,
-        &vec![0.0; 16],
+        &[0.0; 16],
         4,
         4,
         Some(shifted),
@@ -564,7 +549,7 @@ fn finding1_bilinear_fractional_sampling_interior_is_correct_but_edges_are_not()
 // ---------------------------------------------------------------------------
 
 #[test]
-fn finding2_classify_without_transform_panics() {
+fn finding2_classify_without_transform_is_a_structured_error() {
     let dir = AuditDir::new("f2-notransform");
     let input = dir.path.join("plain.tif");
     let output = dir.path.join("classified.tif");
@@ -601,22 +586,10 @@ fn finding2_classify_without_transform_panics() {
         run.stdout.trim(),
         run.stderr.trim()
     );
+    // Fixed: a structured error, exit 0, no artifacts.
     assert!(!run.timed_out);
-    assert_eq!(
-        run.code,
-        Some(101),
-        "Rust panic exit code; stdout={:?}",
-        run.stdout
-    );
-    assert!(
-        run.stdout.trim().is_empty(),
-        "a panic produces no structured response"
-    );
-    assert!(
-        run.stderr.contains("panicked"),
-        "stderr should contain the panic message, got: {}",
-        run.stderr
-    );
+    assert_eq!(run.code, Some(0), "stderr={}", run.stderr);
+    assert_eq!(run.first()["error"]["code"], "input_transform_missing");
     assert!(!output.exists());
     assert!(!report.exists());
 }
@@ -662,7 +635,7 @@ fn finding2_tiff_without_any_geotiff_metadata_is_a_structured_error() {
 }
 
 #[test]
-fn finding2_classify_accepts_missing_crs_but_panics_when_transform_is_also_missing() {
+fn finding2_classify_refuses_missing_crs() {
     let dir = AuditDir::new("f2-crs");
     // Transform present, CRS absent: accepted end-to-end.
     let input = dir.path.join("no-crs.tif");
@@ -688,10 +661,12 @@ fn finding2_classify_accepts_missing_crs_but_panics_when_transform_is_also_missi
         "EVIDENCE finding2 no-crs library call: {}",
         summarize(&result)
     );
-    let report_value = result.expect("classification without CRS is accepted");
-    assert_eq!(report_value["outputs"]["report"]["written"], true);
-    let written = GeoTiffFile::open(&output).unwrap();
-    assert_eq!(written.epsg(), None, "output has no CRS");
+    // Fixed: an unverified CRS is refused, as prepare, mask and overlay refuse it, instead of
+    // writing a classified raster with no CRS.
+    let error = result.expect_err("classification without CRS is refused");
+    assert_eq!(error["code"], "input_crs_missing");
+    assert!(!output.exists());
+    assert!(!report.exists());
 
     // CRS present, transform missing: reaches the unwrap and panics (dedicated test).
     // With both metadata kinds missing, the reader rejects the file before classification.
@@ -759,7 +734,7 @@ fn finding3_first_operation_can_no_longer_destroy_the_second_operations_source()
     let second_values: Vec<f32> = (101..=116).map(|value| value as f32).collect();
     write_f32(
         &reference,
-        &vec![0.0; 16],
+        &[0.0; 16],
         4,
         4,
         Some(grid_transform()),
@@ -817,7 +792,7 @@ fn finding3_batch_guard_rejects_existing_destination_without_overwrite() {
     let second = dir.path.join("second.tif");
     write_f32(
         &reference,
-        &vec![0.0; 16],
+        &[0.0; 16],
         4,
         4,
         Some(grid_transform()),
@@ -866,7 +841,7 @@ fn finding3_duplicate_destinations_are_rejected() {
     let destination = dir.path.join("shared.tif");
     write_f32(
         &reference,
-        &vec![0.0; 16],
+        &[0.0; 16],
         4,
         4,
         Some(grid_transform()),
@@ -941,7 +916,7 @@ fn citation_pair(dir: &AuditDir) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn finding4_same_epsg_different_citation_is_inconsistent_across_commands() {
+fn finding4_same_epsg_different_citation_is_equivalent_in_every_command() {
     let dir = AuditDir::new("f4-citation");
     let (a, b) = citation_pair(&dir);
     let crs_a = format!("{:?}", GeoTiffFile::open(&a).unwrap().crs());
@@ -960,9 +935,10 @@ fn finding4_same_epsg_different_citation_is_inconsistent_across_commands() {
         "EVIDENCE finding4 inspect crs_equivalence={}",
         inspection["validation"]["crs_equivalence"]["status"]
     );
+    // Fixed: one rule everywhere; citation text alone is not a CRS difference.
     assert_eq!(
         inspection["validation"]["crs_equivalence"]["status"],
-        "fail"
+        "pass"
     );
 
     let prepared = prepare_rasters(&json!({
@@ -976,9 +952,8 @@ fn finding4_same_epsg_different_citation_is_inconsistent_across_commands() {
     }));
     println!("EVIDENCE finding4 prepare: {}", summarize(&prepared));
     let prepared = prepared.expect("request accepted");
-    assert_eq!(prepared["operations"][0]["error"]["code"], "crs_mismatch");
+    assert_eq!(prepared["operations"][0]["status"], "prepared");
 
-    // The AOI path uses EPSG equality and therefore treats the same pair as compatible.
     let geometry = full_grid_geojson(&dir.path.join("aoi.geojson"));
     let masked = mask_rasters(&json!({
         "reference_path": a,
@@ -1200,7 +1175,7 @@ fn mask_with_shapefile(
     let values: Vec<f32> = (1..=16).map(|value| value as f32).collect();
     write_f32(
         &reference,
-        &vec![0.0; 16],
+        &[0.0; 16],
         4,
         4,
         Some(grid_transform()),
@@ -1236,7 +1211,7 @@ fn mask_with_shapefile(
 }
 
 #[test]
-fn finding5_projected_shapefile_prj_is_rejected() {
+fn finding5_projected_shapefile_prj_is_identified() {
     let dir = AuditDir::new("f5-projected");
     for (label, prj) in [
         ("wkt1", WKT1_PROJECTED),
@@ -1256,8 +1231,11 @@ fn finding5_projected_shapefile_prj_is_rejected() {
                 );
             }
             "wkt1" | "wkt2" => {
-                let error = result.expect_err("projected WKT is currently rejected");
-                assert_eq!(error["code"], "aoi_crs_missing_or_unidentified");
+                // Fixed: the projected CRS resolves to EPSG:32633, so against the 4326
+                // reference the refusal is the honest one: no reprojection.
+                let error = result.expect_err("projected AOI against a geographic raster");
+                assert_eq!(error["code"], "aoi_crs_mismatch");
+                assert!(error["message"].as_str().unwrap().contains("32633"));
             }
             "missing" => {
                 let error = result.expect_err("missing authority is rejected");
@@ -1269,7 +1247,7 @@ fn finding5_projected_shapefile_prj_is_rejected() {
 }
 
 #[test]
-fn finding5_request_crs_is_ignored_for_shapefiles() {
+fn finding5_conflicting_request_crs_is_rejected_for_shapefiles() {
     let dir = AuditDir::new("f5-override");
     let result = mask_with_shapefile(
         &dir,
@@ -1281,10 +1259,20 @@ fn finding5_request_crs_is_ignored_for_shapefiles() {
         "EVIDENCE finding5 crs_epsg=3857 with 4326 prj: {}",
         summarize(&result)
     );
-    let report = result.expect("request is accepted");
-    // The explicit request CRS is silently ignored; the .prj wins.
+    // Fixed: a request CRS that conflicts with the .prj is rejected, as for GeoJSON.
+    let error = result.expect_err("conflicting CRS metadata");
+    assert_eq!(error["code"], "conflicting_crs_metadata");
+
+    // A .prj without an authority is identified by an explicit request CRS.
+    let result = mask_with_shapefile(
+        &dir,
+        WKT_NO_AUTHORITY,
+        "explicit",
+        json!({ "crs_epsg": 4326 }),
+    );
+    let report = result.expect("explicit CRS identifies an authority-less .prj");
     assert_eq!(report["status"], "success");
-    assert_eq!(report["aoi"]["crs"]["epsg"], 4326);
+    assert_eq!(report["aoi"]["source"]["crs_source"], "request crs_epsg");
 }
 
 // ---------------------------------------------------------------------------
@@ -1292,7 +1280,7 @@ fn finding5_request_crs_is_ignored_for_shapefiles() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn finding6_nodata_can_disagree_with_written_pixels() {
+fn finding6_unrepresentable_nodata_is_refused_at_load() {
     let dir = AuditDir::new("f6-nodata");
     let geometry = left_half_geojson(&dir.path.join("left.geojson"));
     // (a) A crafted UInt8 raster declaring NoData -9999: the request is accepted and
@@ -1321,26 +1309,17 @@ fn finding6_nodata_can_disagree_with_written_pixels() {
         "inputs": [{ "path": crafted, "destination": crafted_out }]
     }));
     println!("EVIDENCE finding6 u8 -9999 mask: {}", summarize(&result));
-    let report = result.expect("mask reports per-operation failures");
-    assert_eq!(report["status"], "partial_failure");
-    let error = &report["operations"][0]["error"];
-    assert_eq!(error["code"], "output_write_failed");
+    // Fixed: refused when the raster is read, before any processing or file is written.
+    let error = result.expect_err("unrepresentable NoData is refused");
+    assert_eq!(error["code"], "unsupported_nodata");
     assert!(
         error["message"]
             .as_str()
             .unwrap()
             .contains("not representable"),
-        "unexpected message: {}",
-        error["message"]
+        "{error}"
     );
-    let leftover = fs::metadata(&crafted_out)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
-    println!("EVIDENCE finding6 rejected write leftover_bytes={leftover}");
-    assert!(
-        GeoTiffFile::open(&crafted_out).is_err(),
-        "a rejected write must not leave a readable raster behind"
-    );
+    assert!(!crafted_out.exists(), "no output file is created");
 
     // (b) Fractional and out-of-range sentinels for UInt8 are likewise rejected.
     for (label, nodata) in [("fractional", "0.5"), ("out-of-range", "300")] {
@@ -1361,12 +1340,9 @@ fn finding6_nodata_can_disagree_with_written_pixels() {
             "inputs": [{ "path": source, "destination": destination }]
         }));
         println!("EVIDENCE finding6 u8 {nodata} mask: {}", summarize(&result));
-        let report = result.expect("mask reports per-operation failures");
-        assert_eq!(report["status"], "partial_failure");
-        assert_eq!(
-            report["operations"][0]["error"]["code"],
-            "output_write_failed"
-        );
+        let error = result.expect_err("unrepresentable NoData is refused");
+        assert_eq!(error["code"], "unsupported_nodata");
+        assert!(!destination.exists());
     }
 
     // (c) A representable sentinel (255) is written consistently.
@@ -1667,7 +1643,7 @@ fn cyclic(n: usize) -> Vec<Vec<f64>> {
 }
 
 #[test]
-fn finding8_reject_policy_does_not_reject_undefined_consistency() {
+fn finding8_reject_policy_rejects_unverifiable_consistency() {
     // n = 2: the random index is zero, so consistency is reported as undefined.
     let couple = ahp_request(&["a", "b"], ones(2), "reject", None);
     let report = ahp_weights(&couple).expect("2x2 accepted");
@@ -1707,15 +1683,20 @@ fn finding8_reject_policy_does_not_reject_undefined_consistency() {
     assert_eq!(error["code"], "inconsistent_matrix");
     assert!(error["ahp"]["consistency_ratio"].as_f64().unwrap() >= 0.10);
 
-    // n = 11: the RI table ends at 10, so CR is undefined and "reject" is bypassed,
-    // even for an equally inconsistent matrix and regardless of acknowledgement.
+    // n = 11: the RI table ends at 10, so CR is undefined. Fixed: "reject" refuses it unless
+    // the caller explicitly acknowledges unverified weights.
     let ids: Vec<String> = (0..11).map(|index| format!("c{index}")).collect();
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    for allow in [None, Some(true), Some(false)] {
-        let report = ahp_weights(&ahp_request(&refs, cyclic(11), "reject", allow))
-            .expect("undefined consistency is accepted");
+    for allow in [None, Some(false)] {
+        let error = ahp_weights(&ahp_request(&refs, cyclic(11), "reject", allow))
+            .expect_err("unverifiable consistency is refused under reject");
+        assert_eq!(error["code"], "undefined_consistency_ratio");
+    }
+    {
+        let report = ahp_weights(&ahp_request(&refs, cyclic(11), "reject", Some(true)))
+            .expect("acknowledged undefined consistency is accepted");
         println!(
-            "EVIDENCE finding8 n=11 cyclic allow={allow:?}: cr={} status={} policy={} first_weights={:?}",
+            "EVIDENCE finding8 n=11 cyclic allow=Some(true): cr={} status={} policy={} first_weights={:?}",
             report["consistency_ratio"],
             report["consistency_status"],
             report["consistency_policy"],
@@ -1820,35 +1801,16 @@ fn finding9_request_id_is_not_echoed_and_shapes_differ() {
 }
 
 #[test]
-fn finding9_status_blocks_without_a_host_reply() {
+fn finding9_status_answers_without_a_host_reply() {
+    // Fixed: the core CLI has no host, so status answers at once instead of blocking on a
+    // `host.notify` reply (RustGIS tools can't make host requests at all).
     let request = json!({ "kind": "command", "id": "status" });
-    let started = Instant::now();
-    let run = run_with(&request, None, Duration::from_millis(1500));
-    println!(
-        "EVIDENCE finding9 status no-reply: timed_out={} elapsed_ms={} stdout_lines={} exit={:?}",
-        run.timed_out,
-        started.elapsed().as_millis(),
-        run.lines().len(),
-        run.code
-    );
-    assert!(
-        run.timed_out,
-        "status must block waiting for the host reply"
-    );
+    let run = run_with(&request, None, Duration::from_secs(5));
+    assert!(!run.timed_out, "status must not wait for a host reply");
+    assert_eq!(run.code, Some(0));
     let lines = run.lines();
-    assert_eq!(lines[0]["call"]["op"], "host.notify");
-
-    // With a reply it completes and emits a second line.
-    let with_reply = run_with(&request, Some("{\"ok\":true}"), Duration::from_secs(5));
-    println!(
-        "EVIDENCE finding9 status with reply: timed_out={} lines={} second={}",
-        with_reply.timed_out,
-        with_reply.lines().len(),
-        with_reply.lines().get(1).cloned().unwrap_or(Value::Null)
-    );
-    assert!(!with_reply.timed_out);
-    assert_eq!(with_reply.code, Some(0));
-    assert_eq!(with_reply.lines().len(), 2);
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0]["ok"]["message"], "FloodLens core is running.");
 }
 
 #[test]
@@ -1955,59 +1917,5 @@ fn finding9_only_one_request_per_process_and_errors_exit_zero() {
 // Finding 10 - manifest permissions and platform executable
 // ---------------------------------------------------------------------------
 
-#[test]
-fn finding10_manifest_permissions_and_platform_paths() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let plugin_dir = root.join("plugin");
-    let manifest: Value =
-        serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json")).unwrap()).unwrap();
-    let windows_entry = manifest["run"]["windows"][0].as_str().unwrap();
-    let default_entry = manifest["run"]["default"][0].as_str().unwrap();
-    let windows_path = plugin_dir.join(windows_entry);
-    let default_path = plugin_dir.join(default_entry);
-    let permissions = manifest["permissions"].as_array().unwrap();
-    let main_source = fs::read_to_string(root.join("src/main.rs")).unwrap();
-    let mentions_notify = main_source.contains("host.notify");
-
-    println!(
-        "EVIDENCE finding10 permissions={} windows_entry={} exists={} default_entry={} exists={} status_uses_host_notify={}",
-        permissions.len(),
-        windows_entry,
-        windows_path.exists(),
-        default_entry,
-        default_path.exists(),
-        mentions_notify
-    );
-    assert!(permissions.is_empty());
-    assert_eq!(windows_entry, "bin/floodlens_core.exe");
-    assert!(windows_path.exists());
-    assert_eq!(default_entry, "bin/floodlens_core");
-    assert!(
-        !default_path.exists(),
-        "non-Windows launch entry has no corresponding file in the package"
-    );
-    assert!(mentions_notify);
-
-    // The packaged Windows executable still runs the protocol.
-    let mut child = Command::new(&windows_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{}", json!({ "kind": "command", "id": "status" })).unwrap();
-        writeln!(stdin, "{}", json!({ "ok": true })).unwrap();
-        stdin.flush().unwrap();
-    }
-    let output = child.wait_with_output().unwrap();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    println!(
-        "EVIDENCE finding10 packaged exe: exit={:?} lines={}",
-        output.status.code(),
-        stdout.lines().count()
-    );
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(stdout.lines().count(), 2);
-}
+// Finding 10 (manifest permissions and platform paths) is covered by
+// `crates/floodlens-rustgis/tests/manifest.rs`, which checks the tool manifest and its run entries.

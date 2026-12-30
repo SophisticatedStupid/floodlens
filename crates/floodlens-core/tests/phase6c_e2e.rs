@@ -53,7 +53,7 @@ fn phase6c_known_answer_pipeline_through_production_protocol() {
     .unwrap();
 
     let status = run_status();
-    assert_eq!(status["ok"]["message"], "FloodLens is running.");
+    assert_eq!(status["ok"]["message"], "FloodLens core is running.");
 
     let inspection = run_command(json!({
         "kind":"command","id":"inspect_rasters","params":{"raster_a":reference,"raster_b":source_a}
@@ -234,12 +234,11 @@ fn phase6c_protocol_and_failure_cases_are_structured() {
         "malformed request stderr: {}",
         String::from_utf8_lossy(&raw.stderr)
     );
-    assert_eq!(
+    assert!(
         parse_first_json(&raw.stdout)["error"]
             .as_str()
             .unwrap()
-            .contains("Invalid JSON"),
-        true
+            .contains("Invalid JSON")
     );
 
     let unknown = run_command(json!({"kind":"command","id":"unknown_command","params":{}}));
@@ -680,21 +679,19 @@ fn write_sized_raster(path: &Path, size: u32, values: Vec<f32>, nodata: Option<f
 
 fn run_status() -> Value {
     let executable = executable_path();
-    let output = run_process(
-        executable,
-        b"{\"kind\":\"command\",\"id\":\"status\"}\n{\"ok\":true}\n",
-    );
+    let output = run_process(executable, b"{\"kind\":\"command\",\"id\":\"status\"}\n");
     assert!(
         output.status.success(),
         "status stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // The core CLI answers status itself, with no host request (it has no host).
     let lines: Vec<Value> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines[0]["call"]["op"], "host.notify");
-    lines[1].clone()
+    assert_eq!(lines.len(), 1, "status must answer in one line");
+    lines[0].clone()
 }
 
 fn run_command(request: Value) -> Value {

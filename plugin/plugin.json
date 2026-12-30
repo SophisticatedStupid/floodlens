@@ -1,51 +1,620 @@
 {
   "id": "floodlens",
   "name": "FloodLens",
-  "version": "0.1.0",
-  "description": "Flood susceptibility analysis and geoprocessing tools.",
+  "version": "0.2.0",
+  "description": "Flood susceptibility mapping: check and align criterion rasters, mask them by an area of interest, weight them with AHP (Saaty 1980), overlay them into a susceptibility index and classify it.",
   "author": "FloodLens contributors",
   "license": "MIT",
   "runtime": "process",
+  "minRustgisVersion": "0.14.0",
   "run": {
-    "windows": ["bin/floodlens_core.exe"],
-    "default": ["bin/floodlens_core"]
+    "windows": [
+      "bin/windows/floodlens.exe"
+    ],
+    "linux": [
+      "bin/linux/floodlens"
+    ],
+    "macos": [
+      "bin/macos/floodlens"
+    ]
   },
-  "permissions": [],
-  "commands": [
+  "permissions": [
+    "files"
+  ],
+  "tools": [
     {
-      "id": "status",
-      "label": "FloodLens Status",
-      "help": "Check whether the FloodLens processing engine is running."
+      "id": "inspect-rasters",
+      "name": "FloodLens: Inspect Raster Compatibility",
+      "toolbox": "FloodLens",
+      "summary": "Check whether two GeoTIFFs share a CRS, overlap (Separating Axis Theorem) and sit on an identical grid, before a weighted overlay.",
+      "params": [
+        {
+          "name": "rasterA",
+          "label": "Raster A",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "rasterB",
+          "label": "Raster B",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        }
+      ]
     },
     {
-      "id": "inspect_rasters",
-      "label": "Inspect Raster Compatibility",
-      "help": "Read-only GeoTIFF metadata and compatibility inspection for two raster paths."
+      "id": "prepare-rasters",
+      "name": "FloodLens: Prepare Rasters",
+      "toolbox": "FloodLens",
+      "summary": "Align single-band rasters in the reference raster's CRS to its exact grid (extent, cell size, origin). Never reprojects.",
+      "params": [
+        {
+          "name": "reference",
+          "label": "Reference raster",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "Defines the target extent, cell size and CRS."
+        },
+        {
+          "name": "input1",
+          "label": "Raster 1",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "Rasters in the reference raster's CRS. Up to 8 per run."
+        },
+        {
+          "name": "input2",
+          "label": "Raster 2",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input3",
+          "label": "Raster 3",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input4",
+          "label": "Raster 4",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input5",
+          "label": "Raster 5",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input6",
+          "label": "Raster 6",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input7",
+          "label": "Raster 7",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input8",
+          "label": "Raster 8",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "dataKind",
+          "label": "Data kind",
+          "kind": "choice",
+          "choices": [
+            "Continuous",
+            "Categorical"
+          ],
+          "default": "Continuous",
+          "help": "Categorical rasters (land cover, soil class) must use Nearest."
+        },
+        {
+          "name": "resampling",
+          "label": "Resampling",
+          "kind": "choice",
+          "choices": [
+            "Bilinear",
+            "Nearest"
+          ],
+          "default": "Bilinear"
+        },
+        {
+          "name": "outputFolder",
+          "label": "Output folder",
+          "kind": "folder",
+          "required": true
+        },
+        {
+          "name": "suffix",
+          "label": "Output name suffix",
+          "kind": "text",
+          "default": "_aligned",
+          "help": "Each output is <input name>_aligned.tif in the output folder."
+        },
+        {
+          "name": "overwrite",
+          "label": "Replace existing outputs",
+          "kind": "bool",
+          "default": false,
+          "help": "Outputs that already exist are refused unless this is ticked."
+        }
+      ]
     },
     {
-      "id": "prepare_rasters",
-      "label": "Prepare Rasters",
-      "help": "Align compatible single-band rasters to an explicit reference grid."
+      "id": "mask-rasters",
+      "name": "FloodLens: Mask Rasters by AOI",
+      "toolbox": "FloodLens",
+      "summary": "Set cells whose centres fall outside a polygon area of interest to NoData, for rasters aligned to the reference grid.",
+      "params": [
+        {
+          "name": "reference",
+          "label": "Reference raster",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "The grid the inputs are aligned to; its CRS must match the AOI layer's."
+        },
+        {
+          "name": "aoi",
+          "label": "AOI layer",
+          "kind": "polygonLayer",
+          "required": true,
+          "crs": "layer",
+          "help": "Polygon or MultiPolygon area of interest in the raster's CRS. Invalid geometries are reported, not dropped silently."
+        },
+        {
+          "name": "input1",
+          "label": "Raster 1",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "Rasters aligned to the reference grid. Up to 8 per run."
+        },
+        {
+          "name": "input2",
+          "label": "Raster 2",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input3",
+          "label": "Raster 3",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input4",
+          "label": "Raster 4",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input5",
+          "label": "Raster 5",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input6",
+          "label": "Raster 6",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input7",
+          "label": "Raster 7",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input8",
+          "label": "Raster 8",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "outputFolder",
+          "label": "Output folder",
+          "kind": "folder",
+          "required": true
+        },
+        {
+          "name": "suffix",
+          "label": "Output name suffix",
+          "kind": "text",
+          "default": "_masked",
+          "help": "Each output is <input name>_masked.tif in the output folder."
+        },
+        {
+          "name": "overwrite",
+          "label": "Replace existing outputs",
+          "kind": "bool",
+          "default": false,
+          "help": "Outputs that already exist are refused unless this is ticked."
+        }
+      ]
     },
     {
-      "id": "mask_rasters",
-      "label": "Mask Rasters by AOI",
-      "help": "Mask aligned rasters using a validated Polygon or MultiPolygon AOI."
+      "id": "ahp-weights",
+      "name": "FloodLens: Calculate AHP Weights",
+      "toolbox": "FloodLens",
+      "summary": "Derive criterion weights and the consistency ratio from a Saaty (1980) pairwise comparison matrix.",
+      "params": [
+        {
+          "name": "criteria",
+          "label": "Criteria",
+          "kind": "text",
+          "required": true,
+          "help": "Criterion names in matrix order, separated by commas. Example: Slope, Rainfall, Distance to river"
+        },
+        {
+          "name": "matrix",
+          "label": "Pairwise matrix",
+          "kind": "text",
+          "required": true,
+          "help": "Saaty pairwise comparisons, one row per criterion in order: rows separated by ';', entries by spaces or commas, fractions allowed. Example: 1 3 5; 1/3 1 3; 1/5 1/3 1"
+        },
+        {
+          "name": "consistency",
+          "label": "Inconsistent matrix",
+          "kind": "choice",
+          "choices": [
+            "Reject",
+            "Warn"
+          ],
+          "default": "Reject",
+          "help": "Reject a matrix with consistency ratio CR >= 0.10 (Saaty's guideline), or warn and continue."
+        }
+      ]
     },
     {
-      "id": "ahp_weights",
-      "label": "Calculate AHP Weights",
-      "help": "Validate a pairwise-comparison matrix and calculate AHP weights and consistency."
+      "id": "weighted-overlay",
+      "name": "FloodLens: Weighted Overlay",
+      "toolbox": "FloodLens",
+      "summary": "Standardize aligned criterion rasters to 0-1 and combine them with AHP weights into a continuous flood susceptibility index.",
+      "params": [
+        {
+          "name": "reference",
+          "label": "Reference raster",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "The grid every criterion raster must already match exactly."
+        },
+        {
+          "name": "input1",
+          "label": "Criterion raster 1",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "help": "Aligned criterion rasters, in matrix order. Up to 8."
+        },
+        {
+          "name": "input2",
+          "label": "Criterion raster 2",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input3",
+          "label": "Criterion raster 3",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input4",
+          "label": "Criterion raster 4",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input5",
+          "label": "Criterion raster 5",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input6",
+          "label": "Criterion raster 6",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input7",
+          "label": "Criterion raster 7",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "input8",
+          "label": "Criterion raster 8",
+          "kind": "file",
+          "mode": "path",
+          "required": false,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "names",
+          "label": "Criterion names",
+          "kind": "text",
+          "help": "Optional names in raster order, separated by commas; file names are used otherwise."
+        },
+        {
+          "name": "standardization",
+          "label": "Standardization rules",
+          "kind": "text",
+          "required": true,
+          "help": "One rule per raster, in order, separated by ';'. 'minmax MIN MAX higher|lower [clamp]' (higher: higher values are more susceptible) or 'categorical 1=0.2, 2=0.6, 3=1'. Example: minmax 0 45 higher; minmax 0 5000 lower clamp"
+        },
+        {
+          "name": "matrix",
+          "label": "Pairwise matrix",
+          "kind": "text",
+          "required": true,
+          "help": "Saaty pairwise comparisons, one row per criterion in order: rows separated by ';', entries by spaces or commas, fractions allowed. Example: 1 3 5; 1/3 1 3; 1/5 1/3 1"
+        },
+        {
+          "name": "consistency",
+          "label": "Inconsistent matrix",
+          "kind": "choice",
+          "choices": [
+            "Reject",
+            "Warn"
+          ],
+          "default": "Reject",
+          "help": "Reject a matrix with consistency ratio CR >= 0.10 (Saaty's guideline), or warn and continue."
+        },
+        {
+          "name": "outputNodata",
+          "label": "Output NoData",
+          "kind": "number",
+          "default": -9999,
+          "help": "Written where any criterion is NoData. Must lie outside 0-1."
+        },
+        {
+          "name": "output",
+          "label": "Output susceptibility index",
+          "kind": "file",
+          "mode": "save",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "default": "susceptibility_index.tif"
+        },
+        {
+          "name": "overwrite",
+          "label": "Replace existing outputs",
+          "kind": "bool",
+          "default": false,
+          "help": "Outputs that already exist are refused unless this is ticked."
+        }
+      ]
     },
     {
-      "id": "weighted_overlay",
-      "label": "Run Weighted Overlay",
-      "help": "Standardize compatible rasters and calculate a continuous weighted susceptibility index."
-    },
-    {
-      "id": "classify_susceptibility",
-      "label": "Classify Susceptibility",
-      "help": "Classify a continuous susceptibility-index GeoTIFF and write a reproducible JSON report."
+      "id": "classify-susceptibility",
+      "name": "FloodLens: Classify Susceptibility",
+      "toolbox": "FloodLens",
+      "summary": "Classify a susceptibility index GeoTIFF into ordered classes and write a reproducible JSON report.",
+      "params": [
+        {
+          "name": "input",
+          "label": "Susceptibility index raster",
+          "kind": "file",
+          "mode": "path",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ]
+        },
+        {
+          "name": "method",
+          "label": "Method",
+          "kind": "choice",
+          "choices": [
+            "Quantile",
+            "Equal interval",
+            "Explicit thresholds"
+          ],
+          "default": "Quantile"
+        },
+        {
+          "name": "classes",
+          "label": "Number of classes",
+          "kind": "number",
+          "default": 5,
+          "help": "For Quantile and Equal interval."
+        },
+        {
+          "name": "thresholds",
+          "label": "Thresholds",
+          "kind": "text",
+          "help": "For Explicit thresholds: increasing break values, separated by commas. A value on a threshold belongs to the higher class."
+        },
+        {
+          "name": "labels",
+          "label": "Class labels",
+          "kind": "text",
+          "help": "Optional, one per class from lowest to highest, separated by commas. Example: Very low, Low, Moderate, High, Very high"
+        },
+        {
+          "name": "output",
+          "label": "Output classified raster",
+          "kind": "file",
+          "mode": "save",
+          "required": true,
+          "extensions": [
+            "tif",
+            "tiff"
+          ],
+          "default": "susceptibility_classes.tif"
+        },
+        {
+          "name": "report",
+          "label": "Output report",
+          "kind": "file",
+          "mode": "save",
+          "extensions": [
+            "json"
+          ],
+          "help": "JSON report of thresholds, labels and cell counts. Defaults to the classified raster's name with .json."
+        },
+        {
+          "name": "overwrite",
+          "label": "Replace existing outputs",
+          "kind": "bool",
+          "default": false,
+          "help": "Outputs that already exist are refused unless this is ticked."
+        }
+      ]
     }
   ]
 }
