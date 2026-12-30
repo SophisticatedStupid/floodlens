@@ -1,0 +1,92 @@
+name: Release
+
+# Builds the plugin binary for Windows, Linux and macOS (universal), packs them into one
+# .rgplugin and attaches it to the GitHub release for the tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and upload to (for example v0.2.0)
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - platform: windows
+            os: windows-latest
+          - platform: linux
+            os: ubuntu-22.04
+          - platform: macos
+            os: macos-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - run: rustup update stable && rustup default stable
+      - name: Build (Windows, Linux)
+        if: matrix.platform != 'macos'
+        shell: bash
+        run: |
+          cargo build --release --locked -p floodlens-rustgis
+          mkdir out
+          cp target/release/floodlens$([ "${{ matrix.platform }}" = windows ] && echo .exe) out/
+      - name: Build (macOS universal)
+        if: matrix.platform == 'macos'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked -p floodlens-rustgis --target aarch64-apple-darwin
+          cargo build --release --locked -p floodlens-rustgis --target x86_64-apple-darwin
+          mkdir out
+          lipo -create -output out/floodlens \
+            target/aarch64-apple-darwin/release/floodlens \
+            target/x86_64-apple-darwin/release/floodlens
+          lipo -info out/floodlens
+      - name: Smoke test
+        shell: bash
+        run: |
+          echo '{"abi":1,"kind":"status","id":"x"}' | out/floodlens* | grep -q 'geoprocessing tools only'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.platform }}
+          path: out/
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: bins
+      - name: Check the tag matches the manifest version
+        run: |
+          version=$(python3 -c "import json;print(json.load(open('plugin/plugin.json'))['version'])")
+          test "v$version" = "$TAG" || { echo "tag $TAG does not match plugin version $version"; exit 1; }
+      - name: Package
+        run: |
+          python3 scripts/package.py \
+            --binary windows=bins/bin-windows/floodlens.exe \
+            --binary linux=bins/bin-linux/floodlens \
+            --binary macos=bins/bin-macos/floodlens
+          cd dist && sha256sum *.rgplugin | tee SHA256SUMS.txt
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "FloodLens ${TAG#v}" --generate-notes
+          gh release upload "$TAG" dist/*.rgplugin dist/SHA256SUMS.txt --clobber

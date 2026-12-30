@@ -8,6 +8,10 @@ and classify it.
 The analysis lives in a host-independent library, so the same code and tests can back other
 hosts (a QGIS Processing provider is planned).
 
+**Install:** download `floodlens-<version>.rgplugin` from the
+[latest release](https://github.com/SophisticatedStupid/floodlens/releases/latest) and install it
+with **Plugins › Plugin Manager › Settings › Install From File…** (RustGIS 0.14.0 or later).
+
 | Crate | What it is |
 |---|---|
 | [`crates/floodlens-core`](crates/floodlens-core) | The analysis library, plus a `floodlens_core` command line (one JSON request in, one JSON report out) for hosts other than RustGIS. |
@@ -77,8 +81,12 @@ Install the package with **Plugins › Plugin Manager › Settings › Install F
 `rustgis-cli plugins install dist/floodlens-0.2.0.rgplugin`. For development,
 `rustgis-cli plugins install ./plugin` runs the folder in place.
 
-The package holds a binary for the platform it was built on, and its manifest lists only that
-platform. FloodLens is a process plugin, so it runs in the desktop app and on the command line,
+A local build packages only the platform it was built on, and its manifest lists only that
+platform. The [releases](https://github.com/SophisticatedStupid/floodlens/releases) carry one
+package with Windows, Linux and macOS (universal) binaries, built by
+[.github/workflows/release.yml](.github/workflows/release.yml) for each `v*` tag.
+
+FloodLens is a process plugin, so it runs in the desktop app and on the command line,
 not in the web app.
 
 ### Try it
