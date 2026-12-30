@@ -274,7 +274,7 @@ checksum = "37007738a80ea34f969af54a3390dd72cacdef654974cfd449c9f6f72dbaac10"
 
 [[package]]
 name = "floodlens-rustgis"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "floodlens_core",
  "serde_json",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "floodlens_core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "geo",
  "geo-types",

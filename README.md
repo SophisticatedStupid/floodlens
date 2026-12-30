@@ -78,7 +78,7 @@ python scripts/package.py --dev    # copy the binary into plugin/bin/ for a fold
 ```
 
 Install the package with **Plugins › Plugin Manager › Settings › Install From File…**, or
-`rustgis-cli plugins install dist/floodlens-0.2.0.rgplugin`. For development,
+`rustgis-cli plugins install dist/floodlens-0.2.1.rgplugin`. For development,
 `rustgis-cli plugins install ./plugin` runs the folder in place.
 
 A local build packages only the platform it was built on, and its manifest lists only that

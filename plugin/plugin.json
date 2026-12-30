@@ -1,10 +1,11 @@
 {
   "id": "floodlens",
   "name": "FloodLens",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Flood susceptibility mapping: check and align criterion rasters, mask them by an area of interest, weight them with AHP (Saaty 1980), overlay them into a susceptibility index and classify it.",
   "author": "FloodLens contributors",
   "license": "MIT",
+  "homepage": "https://github.com/SophisticatedStupid/floodlens",
   "runtime": "process",
   "minRustgisVersion": "0.14.0",
   "run": {
